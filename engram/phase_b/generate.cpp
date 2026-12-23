@@ -177,38 +177,50 @@ void run(const std::string &dir) {
     check(llama_model_meta_val_str(model.get(),"general.architecture",arch,sizeof arch)>0 &&
           std::string(arch)=="muse-glimmer" && llama_model_n_embd(model.get())==6656 &&
           llama_vocab_n_tokens(vocab)==202048,"wrong model");
-    const std::string text=cfg.at("prompt");
-    check(!text.empty() && text.size()<=1048576,"bad prompt length");
-    std::vector<llama_token> prompt(text.size()+32);
-    int n=llama_tokenize(vocab,text.data(),text.size(),prompt.data(),prompt.size(),true,cfg.at("chat"));
-    check(n>0 && n<=65536,"tokenization failed");
-    prompt.resize(n);
-    if (cfg.at("chat").get<bool>())
-        check(prompt[0]==llama_vocab_bos(vocab) && n>1 && prompt[1]>=200000,"unexpected chat tokenizer");
     v3_state s{};
     v3_storage storage;
     Donor donor;
     std::ofstream out(dir+"/runs.jsonl");
     out.exceptions(std::ios::failbit | std::ios::badbit);
-    for (float a:cfg.at("alphas")) {
-        if (a>0 && !donor.bridge) {
-            donor.bridge=std::make_unique<engram::MuseBridge>((dir+"/bundle").c_str());
-            donor.fd=open(cfg.at("shard").get<std::string>().c_str(),O_RDONLY|O_CLOEXEC);
-            struct stat st{};
-            check(donor.fd>=0 && !fstat(donor.fd,&st) && st.st_size==engram::file_bytes,"invalid donor");
-            std::ifstream in(dir+"/weights",std::ios::binary);
-            in.exceptions(std::ios::badbit|std::ios::failbit);
-            auto read=[&](void *p,size_t size){in.read(static_cast<char *>(p),size);};
-            read(&s.gamma,4);read(&s.bias,4);read(&s.tau,4);read(&s.eps,4);
-            check(std::isfinite(s.gamma) && std::isfinite(s.bias) && s.tau>=0 &&
-                  s.tau<=1 && s.eps>0 && std::isfinite(s.eps),"bad weights");
-            s.alpha=a;
-            storage.upload(s,!cpu,read);
+    // B1.5 streams one record per completed arm. Never send answer keys to the engine.
+    const bool batch_mode=cfg.contains("jobs");
+    auto execute=[&](const json &job) {
+        const std::string text=job.at("prompt");
+        check(!text.empty() && text.size()<=1048576,"bad prompt length");
+        std::vector<llama_token> prompt(text.size()+32);
+        int n=llama_tokenize(vocab,text.data(),text.size(),prompt.data(),prompt.size(),true,cfg.at("chat"));
+        check(n>0 && n<=65536,"tokenization failed");
+        prompt.resize(n);
+        if (cfg.at("chat").get<bool>())
+            check(prompt[0]==llama_vocab_bos(vocab) && n>1 && prompt[1]>=200000,"unexpected chat tokenizer");
+        for (float a:job.at("alphas")) {
+            if (a>0 && !donor.bridge) {
+                donor.bridge=std::make_unique<engram::MuseBridge>((dir+"/bundle").c_str());
+                donor.fd=open(cfg.at("shard").get<std::string>().c_str(),O_RDONLY|O_CLOEXEC);
+                struct stat st{};
+                check(donor.fd>=0 && !fstat(donor.fd,&st) && st.st_size==engram::file_bytes,"invalid donor");
+                std::ifstream in(dir+"/weights",std::ios::binary);
+                in.exceptions(std::ios::badbit|std::ios::failbit);
+                auto read=[&](void *p,size_t size){in.read(static_cast<char *>(p),size);};
+                read(&s.gamma,4);read(&s.bias,4);read(&s.tau,4);read(&s.eps,4);
+                check(std::isfinite(s.gamma) && std::isfinite(s.bias) && s.tau>=0 &&
+                      s.tau<=1 && s.eps>0 && std::isfinite(s.eps),"bad weights");
+                s.alpha=a;
+                storage.upload(s,!cpu,read);
+            }
+            auto data=generate(model.get(),prompt,cfg,s,donor,a);
+            if (batch_mode) data["case"]=job.at("case");
+            auto &stream = batch_mode ? std::cout : static_cast<std::ostream &>(out);
+            if (batch_mode) stream << "B15 ";
+            stream << data.dump(-1,' ',false,json::error_handler_t::replace) << std::endl;
+            std::cerr << "B1 alpha=" << a << " generated=" << data.at("generated")
+                      << " finish=" << data.at("finish") << '\n';
         }
-        auto data=generate(model.get(),prompt,cfg,s,donor,a);
-        out << data.dump(-1,' ',false,json::error_handler_t::replace) << std::endl;
-        std::cerr << "B1 alpha=" << a << " generated=" << data.at("generated")
-                  << " finish=" << data.at("finish") << '\n';
+    };
+    if (batch_mode) {
+        for (const auto &job:cfg.at("jobs")) execute(job);
+    } else {
+        execute(cfg);
     }
 }
 }
