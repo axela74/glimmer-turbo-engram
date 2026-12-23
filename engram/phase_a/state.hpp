@@ -10,5 +10,8 @@ struct v3_state {
     float gamma, bias, tau, eps, alpha;
     std::vector<llama_token> ids;
     std::vector<float> rows;
+    size_t row_base = 0;
+    bool trace = false;
+    ggml_tensor *gate = nullptr;
 };
 extern "C" LLAMA_API void muse_v3_bind(v3_state *state);
